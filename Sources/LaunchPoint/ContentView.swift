@@ -39,12 +39,14 @@ private final class DragCoordinates {
 private struct DragFloat<Content: View>: View {
     @ObservedObject var point: DragPoint
     let grab: CGSize
+    var origin: CGPoint = .zero
     @ViewBuilder let content: Content
 
     var body: some View {
         content
-            .position(x: point.location.x - grab.width,
-                      y: point.location.y - grab.height)
+            .position(x: point.location.x - origin.x - grab.width,
+                      y: point.location.y - origin.y - grab.height)
+            .transaction { $0.disablesAnimations = true; $0.animation = nil }
             .allowsHitTesting(false)
     }
 }
@@ -258,6 +260,8 @@ struct ContentView: View {
     @State private var panelFrame: CGRect = .zero          // 面板窗口坐标 frame
     @State private var hoveredEntryID: String?             // 鼠标悬停的图标,提供轻量的反馈
     @State private var scrollingDropTargetID: String?
+    @State private var dragGrid = DragGridIndex()
+    @State private var dragEntries: [String: PageEntry] = [:]
     @State private var scrollingEntryFrames: [String: CGRect] = [:]
     @State private var panelScrollingTarget: ScrollingDropTarget?
     @State private var verticalDraggingEntry: PageEntry?
@@ -266,8 +270,6 @@ struct ContentView: View {
     @State private var scrollingDragBaseEntries: [PageEntry]?
     @State private var scrollingViewportFrame: CGRect = .zero
     @State private var lastVerticalAutoScroll = Date.distantPast
-    @State private var lastPagingDragUpdate: TimeInterval = 0
-    @State private var lastVerticalDragUpdate: TimeInterval = 0
 
     // The coordinate store is intentionally non-observable. The floating icon
     // observes the matching DragPoint, while the grid reads these values only
@@ -340,13 +342,27 @@ struct ContentView: View {
         return nil
     }
 
-    /// 拖拽期间的动效参数，取自原生 Launchpad 复刻实现
-    /// 让位必须短于连续拖动的目标切换间隔，否则每次换槽都会重新启动一条
-    /// 尚未完成的弹簧，图标会明显追不上指针。
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var mergeCandidate: String?
+    @State private var mergeWork: DispatchWorkItem?
+
+    // 同一目标内的鼠标移动不重置计时。离开、翻页或松手时取消。
+    private func waitForMerge(_ id: String?, action: @escaping () -> Void = {}) {
+        guard mergeCandidate != id else { return }
+        mergeWork?.cancel()
+        mergeWork = nil
+        mergeCandidate = id
+        guard let id else { return }
+        let work = DispatchWorkItem {
+            guard mergeCandidate == id else { return }
+            action()
+        }
+        mergeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+    }
+
     private enum DragMotion {
-        static let reflow = Animation.interactiveSpring(response: 0.16,
-                                                        dampingFraction: 0.86,
-                                                        blendDuration: 0.06)
+        static let reflow = Animation.spring(response: 0.30, dampingFraction: 1)
         static let hover = Animation.interactiveSpring(response: 0.18,
                                                        dampingFraction: 0.86,
                                                        blendDuration: 0.06)
@@ -625,7 +641,7 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            store.refreshAsync()
+            store.refreshOnWake()
             focusSearch()
         }
         .onReceive(store.$items) { items in
@@ -634,7 +650,7 @@ struct ContentView: View {
         }
         // 每次从菜单栏/快捷键重新唤起时:重新对账(捕捉新装/卸载)并聚焦搜索框
         .onReceive(NotificationCenter.default.publisher(for: .refocusSearch)) { _ in
-            store.refreshAsync()
+            store.refreshOnWake()
             focusSearch()
         }
         // Esc/隐藏 终止拖拽:不落盘,布局弹回原状;同一次按住期间不得重新开始
@@ -650,7 +666,7 @@ struct ContentView: View {
         .onChange(of: state.openFolderID) { _, id in
             if id == nil { focusSearch() }
         }
-        .onChange(of: state.query) { old, new in
+        .onChange(of: state.effectiveQuery) { old, new in
             // 拖拽中打字会切走分页视图、销毁手势:先取消拖拽防状态泄漏
             if AppState.shared.isDragging {
                 AppState.shared.dragInhibited = true
@@ -1017,6 +1033,17 @@ struct ContentView: View {
 
     // MARK: - 搜索框
 
+    private func refreshComposition(_ editor: NSTextView) {
+        // AppKit 完成这一轮编辑后 markedRange 才稳定，提交和取消都回到绑定值。
+        DispatchQueue.main.async { [weak editor] in
+            guard searchFocused, let editor, editor === NSApp.keyWindow?.firstResponder,
+                  !state.showSettings, !state.folderTitleEditing,
+                  editor.window?.attachedSheet == nil else { return }
+            let preview = SearchEngine.compositionPreview(editor.string, markedRange: editor.markedRange())
+            if state.composingQuery != preview { state.composingQuery = preview }
+        }
+    }
+
     private var searchField: some View {
         HStack(spacing: 9) {
             Image(systemName: "magnifyingglass")
@@ -1028,6 +1055,21 @@ struct ContentView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(AppTheme.charcoal)
                 .tint(AppTheme.blue)
+                .onReceive(NotificationCenter.default.publisher(for: NSTextStorage.didProcessEditingNotification)) { note in
+                    guard Thread.isMainThread, searchFocused,
+                          let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                          let storage = note.object as? NSTextStorage,
+                          storage === editor.textStorage else { return }
+                    refreshComposition(editor)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSText.didChangeNotification)) { note in
+                    guard Thread.isMainThread, searchFocused, let editor = note.object as? NSTextView,
+                          editor === NSApp.keyWindow?.firstResponder else { return }
+                    refreshComposition(editor)
+                }
+                .onChange(of: searchFocused) { _, focused in
+                    if !focused { state.composingQuery = nil }
+                }
             Button {
                 state.showFavoritesOnly.toggle()
                 state.highlightedAppID = nil
@@ -1151,12 +1193,14 @@ struct ContentView: View {
                     .contextMenu { blankAreaMenu }
 
                     if let entry = verticalDraggingEntry {
-                        DragFloat(point: scrollingDragPoint, grab: dragGrabOffset) {
+                        DragFloat(point: scrollingDragPoint, grab: .zero,
+                                  origin: geo.frame(in: .global).origin) {
                             floatingIcon(entry)
                         }
                             .zIndex(20)
                     } else if let app = panelDragApp, folderPanelHidden {
-                        DragFloat(point: scrollingDragPoint, grab: .zero) {
+                        DragFloat(point: panelDragPoint, grab: .zero,
+                                  origin: geo.frame(in: .global).origin) {
                             floatingIcon(.app(app))
                         }
                             .zIndex(20)
@@ -1169,6 +1213,7 @@ struct ContentView: View {
                 .onPreferenceChange(ScrollingEntryFrameKey.self) { frames in
                     guard frames != scrollingEntryFrames else { return }
                     scrollingEntryFrames = frames
+                    if verticalDraggingEntry != nil || folderPanelHidden { dragGrid = DragGridIndex(frames) }
                     if let source = verticalDraggingEntry {
                         updateVerticalTarget(at: verticalDragLocation, source: source)
                         autoScrollVertically(at: verticalDragLocation, proxy: scrollProxy)
@@ -1208,6 +1253,8 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .scaleEffect(!reduceMotion && scrollingDropTargetID == entry.id ? 1.06 : 1)
+            .animation(reduceMotion ? nil : DragMotion.hover, value: scrollingDropTargetID == entry.id)
             .zIndex(scrollingDropTargetID == entry.id ? 1 : 0)
             .overlay(alignment: .topTrailing) {
                 if scrollingDropTargetID == entry.id,
@@ -1223,6 +1270,8 @@ struct ContentView: View {
                 }
             }
             .highPriorityGesture(verticalDragGesture(entry, scrollProxy: scrollProxy))
+            .offset(x: offsetX, y: offsetY)
+            .animation(reduceMotion ? nil : DragMotion.reflow, value: targetIndex)
             // 上报的是未位移的基准槽，落点判定才不会被正在让位的图标带偏。
             .background {
                 GeometryReader { geometry in
@@ -1232,8 +1281,6 @@ struct ContentView: View {
                     )
                 }
             }
-            .offset(x: offsetX, y: offsetY)
-            .animation(DragMotion.reflow, value: targetIndex)
     }
 
     private func scrollingDropZone(at location: CGPoint,
@@ -1256,22 +1303,14 @@ struct ContentView: View {
             .onChanged { drag in
                 guard !AppState.shared.dragInhibited else { return }
                 if verticalDraggingEntry == nil {
-                    if let frame = scrollingEntryFrames[entry.id] {
-                        dragGrabOffset = CGSize(width: drag.startLocation.x - frame.midX,
-                                                height: drag.startLocation.y - frame.midY)
-                    } else { dragGrabOffset = .zero }
                     verticalDraggingEntry = entry
                     let base = store.pages.flatMap { $0 }
-                    scrollingDragBaseEntries = base
+                    prepareDragGrid(base)
                     scrollingPreviewEntries = base
                     hoveredEntryID = nil
                     AppState.shared.isDragging = true
                 }
-                let now = ProcessInfo.processInfo.systemUptime
-                // 拖动状态更新限制在 60Hz。更高频的事件只会重复触发整棵 SwiftUI
-                // 视图树求值，不能让低于 60Hz 的布局/动画更快，反而会增加卡顿。
-                guard now - lastVerticalDragUpdate >= (1.0 / 60.0) else { return }
-                lastVerticalDragUpdate = now
+                // 浮层单独观察指针。每次都更新，避免松手前最后一个事件被丢弃。
                 updateScrollingDragLocation(drag.location)
                 updateVerticalTarget(at: drag.location, source: entry)
                 autoScrollVertically(at: drag.location, proxy: scrollProxy)
@@ -1296,8 +1335,15 @@ struct ContentView: View {
             }
     }
 
+    private func prepareDragGrid(_ entries: [PageEntry]) {
+        scrollingDragBaseEntries = entries
+        dragEntries = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        dragGrid = DragGridIndex(scrollingEntryFrames)
+    }
+
     private func updateVerticalTarget(at location: CGPoint, source: PageEntry) {
         if scrollingEntryFrames[source.id]?.contains(location) == true {
+            waitForMerge(nil)
             verticalDropTarget = nil
             scrollingDropTargetID = nil
             // 回到原位等同取消让位：图标弹回起拖时的排列。
@@ -1306,24 +1352,9 @@ struct ContentView: View {
             }
             return
         }
-        // 单循环找最近槽位：省掉每帧 filter 的数组分配与 pow 调用，
-        // 快速来回拖动时这条路径每帧都会走一次。
-        var nearestID: String?
-        var nearestFrame: CGRect?
-        var nearestDistance = CGFloat.greatestFiniteMagnitude
-        for (id, frame) in scrollingEntryFrames where id != source.id {
-            let dx = frame.midX - location.x
-            let dy = frame.midY - location.y
-            let distance = dx * dx + dy * dy
-            if distance < nearestDistance {
-                nearestDistance = distance
-                nearestID = id
-                nearestFrame = frame
-            }
-        }
-        let baseEntries = scrollingDragBaseEntries ?? store.pages.flatMap { $0 }
-        guard let nearestID, let nearestFrame,
-              let target = baseEntries.first(where: { $0.id == nearestID }) else {
+        guard let (id, nearestFrame) = dragGrid.nearest(location, excluding: source.id),
+              let target = dragEntries[id] else {
+            waitForMerge(nil)
             if scrollingPreviewEntries != nil {
                 scrollingPreviewEntries = scrollingDragBaseEntries
             }
@@ -1335,6 +1366,18 @@ struct ContentView: View {
         var zone = scrollingDropZone(at: local, size: nearestFrame.size, source: source)
         if !nearestFrame.insetBy(dx: -8, dy: -8).contains(location), zone == .group {
             zone = location.x < nearestFrame.midX ? .before : .after
+        }
+        if zone == .group {
+            waitForMerge(target.id) {
+                guard verticalDraggingEntry?.id == source.id else { return }
+                verticalDropTarget = ScrollingDropTarget(entryID: target.id, zone: .group)
+                scrollingDropTargetID = target.id
+                scrollingPreviewEntries = scrollingPreview(source: source, target: target, zone: .group)
+            }
+            if scrollingDropTargetID == target.id { return }
+            zone = location.x < nearestFrame.midX ? .before : .after
+        } else {
+            waitForMerge(nil)
         }
         let next = ScrollingDropTarget(entryID: target.id, zone: zone)
         guard next != verticalDropTarget else { return }
@@ -1413,7 +1456,10 @@ struct ContentView: View {
     }
 
     private func finishVerticalDrag() {
+        waitForMerge(nil)
         dragGrabOffset = .zero
+        dragEntries = [:]
+        dragGrid = DragGridIndex()
         verticalDraggingEntry = nil
         verticalDropTarget = nil
         scrollingPreviewEntries = nil
@@ -1517,7 +1563,8 @@ struct ContentView: View {
 
         return entryCell(entry)
             .frame(width: gridCellWidth, height: gridCellHeight)
-            // onto 只显示静态落点提示，避免放大动画与最终槽位产生视觉偏差。
+            .scaleEffect(!reduceMotion && ontoHighlightID == entry.id ? 1.06 : 1)
+            .animation(reduceMotion ? nil : DragMotion.hover, value: ontoHighlightID == entry.id)
             .overlay(alignment: .topTrailing) {
                 if draggingEntry != nil && ontoHighlightID == entry.id {
                     Image(systemName: "folder.badge.plus")
@@ -1531,7 +1578,7 @@ struct ContentView: View {
                 }
             }
             .offset(x: offsetX, y: offsetY)
-            .animation(DragMotion.reflow, value: targetSlot)
+            .animation(reduceMotion ? nil : DragMotion.reflow, value: targetSlot)
     }
 
     @ViewBuilder
@@ -1690,6 +1737,7 @@ struct ContentView: View {
                     // 越出边界:面板隐去,接入网格拖拽管线(跳过起拖格保护)
                     folderPanelHidden = true
                     if state.viewMode == .scrolling {
+                        prepareDragGrid(store.pages.flatMap { $0 })
                         updatePanelScrollingTarget(at: value.location, source: app)
                         return
                     }
@@ -1737,21 +1785,9 @@ struct ContentView: View {
     }
 
     private func updatePanelScrollingTarget(at location: CGPoint, source: AppItem) {
-        var nearestKey: String?
-        var nearestFrame: CGRect?
-        var nearestDistance = CGFloat.greatestFiniteMagnitude
-        for (id, frame) in scrollingEntryFrames {
-            let dx = frame.midX - location.x
-            let dy = frame.midY - location.y
-            let distance = dx * dx + dy * dy
-            if distance < nearestDistance {
-                nearestDistance = distance
-                nearestKey = id
-                nearestFrame = frame
-            }
-        }
-        guard let nearestKey, let nearestFrame,
-              let target = store.pages.flatMap({ $0 }).first(where: { $0.id == nearestKey }) else {
+        guard let (id, nearestFrame) = dragGrid.nearest(location),
+              let target = dragEntries[id] else {
+            waitForMerge(nil)
             panelScrollingTarget = nil
             scrollingDropTargetID = nil
             return
@@ -1759,9 +1795,21 @@ struct ContentView: View {
 
         let local = CGPoint(x: location.x - nearestFrame.minX,
                             y: location.y - nearestFrame.minY)
-        let zone = scrollingDropZone(at: local,
+        var zone = scrollingDropZone(at: local,
                                      size: nearestFrame.size,
                                      source: .app(source))
+        if zone == .group {
+            waitForMerge(target.id) {
+                guard panelDragApp?.id == source.id else { return }
+                panelScrollingTarget = ScrollingDropTarget(entryID: target.id, zone: .group)
+                scrollingDropTargetID = target.id
+                scrollingPreviewEntries = scrollingPreview(source: .app(source), target: target, zone: .group)
+            }
+            if scrollingDropTargetID == target.id { return }
+            zone = location.x < nearestFrame.midX ? .before : .after
+        } else {
+            waitForMerge(nil)
+        }
         let next = ScrollingDropTarget(entryID: target.id, zone: zone)
         guard next != panelScrollingTarget else { return }
         panelScrollingTarget = next
@@ -1772,6 +1820,7 @@ struct ContentView: View {
     }
 
     private func commitPanelScrollingDrag(_ app: AppItem) {
+        waitForMerge(nil)
         let source = PageEntry.app(app)
         if let targetInfo = panelScrollingTarget,
            let target = store.pages.flatMap({ $0 }).first(where: { $0.id == targetInfo.entryID }) {
@@ -1782,10 +1831,12 @@ struct ContentView: View {
                 performScrollingDrop(source: source, onto: target, zone: targetInfo.zone)
             }
         }
+        dragEntries = [:]
+        dragGrid = DragGridIndex()
+        scrollingDragBaseEntries = nil
         panelDragApp = nil
         panelScrollingTarget = nil
         scrollingDropTargetID = nil
-        scrollingEntryFrames = [:]
         scrollingPreviewEntries = nil
         folderPanelHidden = false
         AppState.shared.isDragging = false
@@ -1874,7 +1925,6 @@ struct ContentView: View {
         guard !AppState.shared.dragInhibited else { return }   // 本次按住已被 Esc 取消
         let location = CGPoint(x: value.location.x - pagingAreaFrame.minX,
                                y: value.location.y - pagingAreaFrame.minY)
-        let isStarting = draggingEntry == nil
         if draggingEntry == nil {
             let start = CGPoint(x: value.startLocation.x - pagingAreaFrame.minX,
                                 y: value.startLocation.y - pagingAreaFrame.minY)
@@ -1900,11 +1950,6 @@ struct ContentView: View {
                 dragOrigin = nil
             }
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        // 拖动状态更新限制在 60Hz。更高频的事件只会重复触发整棵 SwiftUI
-        // 视图树求值，不能让低于 60Hz 的布局/动画更快，反而会增加卡顿。
-        guard isStarting || now - lastPagingDragUpdate >= (1.0 / 60.0) else { return }
-        lastPagingDragUpdate = now
         updatePagingDragLocation(location)
         evaluateDragTarget()
         handleEdgeHover()
@@ -1962,8 +2007,13 @@ struct ContentView: View {
            pageIndex < store.pages.count,
            let hit = ontoHit(xInPage: xInPage, y: dragLocation.y, entries: store.pages[pageIndex]),
            hit.id != entry.id {
-            setDropTarget(.onto(page: pageIndex, entryID: hit.id), entry: entry, base: base)
-            return
+            waitForMerge(hit.id) {
+                guard draggingEntry?.id == entry.id else { return }
+                setDropTarget(.onto(page: pageIndex, entryID: hit.id), entry: entry, base: base)
+            }
+            if ontoHighlightID == hit.id { return }
+        } else {
+            waitForMerge(nil)
         }
 
         if pageIndex < store.pages.count,
@@ -2141,6 +2191,7 @@ struct ContentView: View {
 
     /// 结束/取消拖拽:清空拖拽状态;未落盘的预览弹回真实布局;页码防越界(承接页可能消失)。
     private func finishDrag() {
+        waitForMerge(nil)
         edgeFlipWork?.cancel()
         edgeFlipWork = nil
         edgeFlipDirection = 0
@@ -2155,11 +2206,8 @@ struct ContentView: View {
         panelDragApp = nil
         panelScrollingTarget = nil
         scrollingDropTargetID = nil
-        scrollingEntryFrames = [:]
         scrollingPreviewEntries = nil
         folderPanelHidden = false
-        lastPagingDragUpdate = 0
-        lastVerticalDragUpdate = 0
         finishVerticalDrag()
         AppState.shared.isDragging = false
         state.currentPage = min(state.currentPage, max(0, store.pages.count - 1))
@@ -2175,10 +2223,12 @@ struct ContentView: View {
                         .resizable()
                         .interpolation(.high)
                         .frame(width: gridIconSize, height: gridIconSize)
-                    Text(app.displayName)
-                        .font(.system(size: gridLabelFontSize))
-                        .lineLimit(1)
-                        .frame(maxWidth: gridLabelWidth)
+                    if state.viewMode != .scrolling {
+                        Text(app.displayName)
+                            .font(.system(size: gridLabelFontSize))
+                            .lineLimit(1)
+                            .frame(maxWidth: gridLabelWidth)
+                    }
                 }
             case .folder(let info):
                 VStack(spacing: 8) {
@@ -2200,18 +2250,18 @@ struct ContentView: View {
                     .padding(8)
                     .frame(width: gridIconSize, height: gridIconSize)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    Text(info.name.isEmpty ? "未命名文件夹" : info.name)
-                        .font(.system(size: gridLabelFontSize))
-                        .lineLimit(1)
-                        .frame(maxWidth: gridLabelWidth)
+                    if state.viewMode != .scrolling {
+                        Text(info.name.isEmpty ? "未命名文件夹" : info.name)
+                            .font(.system(size: gridLabelFontSize))
+                            .lineLimit(1)
+                            .frame(maxWidth: gridLabelWidth)
+                    }
                 }
             }
         }
         .frame(width: gridCellWidth, height: gridCellHeight)
-        // 拿起来的图标略放大并轻微倾斜，配合投影拉开与网格的层次。
-        .scaleEffect(1.06)
-        .rotationEffect(.degrees(-1.2))
-        .shadow(color: .black.opacity(0.38), radius: 18, y: 9)
+        .scaleEffect(reduceMotion ? 1 : 1.045)
+        .shadow(color: .black.opacity(0.26), radius: 12, y: 6)
     }
 
     /// 单元格:普通视图 + TapGesture 启动。
@@ -2336,8 +2386,9 @@ struct ContentView: View {
     }
 
     private var searchResults: some View {
-        Group {
-            if filtered.isEmpty {
+        let matches = filtered
+        return Group {
+            if matches.isEmpty {
                 // 无结果时给出明确反馈,避免整片空白看起来像应用全部消失
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
@@ -2353,7 +2404,7 @@ struct ContentView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVGrid(columns: gridColumns, spacing: 30) {
-                            ForEach(filtered) { app in
+                            ForEach(matches) { app in
                                 appCell(app).id(app.id)
                             }
                         }

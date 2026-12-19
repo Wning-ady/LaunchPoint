@@ -23,10 +23,12 @@ enum TrackpadMonitorStatus: Equatable {
 final class AppState: ObservableObject {
     static let shared = AppState()
     @Published var query = ""
+    // 预编辑内容只参与匹配，不能回写 TextField，否则会中断输入法候选。
+    @Published var composingQuery: String?
     /// 收藏筛选视图是否打开。收藏顺序与网格布局相互独立。
     @Published var showFavoritesOnly = false
     /// 去除首尾空白后的有效查询:误触空格不应切换搜索态或参与匹配。
-    var effectiveQuery: String { query.trimmingCharacters(in: .whitespaces) }
+    var effectiveQuery: String { (composingQuery ?? query).trimmingCharacters(in: .whitespaces) }
     /// 当前页码。隐藏后不重置——还原"上次打开的位置"(原生默认行为)。
     @Published var currentPage = 0
     /// 键盘高亮的应用(id = 应用路径);nil = 无高亮。
@@ -243,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         registerHotKey()
         setUpKeyMonitor()
         setUpMouseUpMonitor()
-        setUpHotCornerMonitor()
+        hotCornerChanged()
         setUpTrackpadWakeMonitor()
         setUpInstallationMonitor()
         NotificationCenter.default.addObserver(self,
@@ -266,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removeHotCornerMonitors()
         installationMonitor?.cancel()
         installationMonitor = nil
         RawTrackpadMonitor.shared.stop()
@@ -344,6 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let wasVisible = window.isVisible
         let targetFrame = selectedScreen().frame
         if window.frame != targetFrame { window.setFrame(targetFrame, display: false) }
+        AppState.shared.composingQuery = nil
         AppState.shared.query = ""
         AppState.shared.showFavoritesOnly = false
         AppState.shared.highlightedAppID = nil
@@ -755,7 +759,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - 热角
 
-    private func setUpHotCornerMonitor() {
+    private func removeHotCornerMonitors() {
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
+        globalMouseMonitor = nil
+        localMouseMonitor = nil
+    }
+
+    func hotCornerChanged() {
+        removeHotCornerMonitors()
+        hotCornerArmed = true
+        guard Settings.hotCorner != .disabled else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
             DispatchQueue.main.async {
                 self?.activateHotCornerIfNeeded()

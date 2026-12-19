@@ -4,6 +4,14 @@ import Foundation
 /// 支持前缀、词首、单词首字母、缩写、驼峰、包含、拼音全拼与拼音首字母,并按匹配度排序。
 /// 纯 Foundation 实现,可脱离 UI 独立测试。
 enum SearchEngine {
+    static func compositionPreview(_ text: String, markedRange: NSRange) -> String? {
+        guard markedRange.location != NSNotFound, markedRange.length > 0,
+              let range = Range(markedRange, in: text) else { return nil }
+        // 只去掉输入法插入的拼音分隔符，保留已上屏的空格和标点。
+        let letters = text[range].filter { !$0.isWhitespace && !"'’‘".contains($0) }
+        return text.replacingCharacters(in: range, with: letters)
+    }
+
 
     // MARK: - 预计算的检索键
 
@@ -19,7 +27,8 @@ enum SearchEngine {
     /// 仅主线程访问(SwiftUI body / onSubmit / 预热均在主线程)。
     private static var cache: [String: Keys] = [:]
     /// 查询缓存:同一批应用和查询不重复打分排序。
-    private static var rankCache: [String: [AppItem]] = [:]
+    private static var rankCache: [String: [Int]] = [:]
+    private static var rankingFingerprint: Int?
 
     static func keys(for text: String) -> Keys {
         if let hit = cache[text] { return hit }
@@ -197,6 +206,10 @@ enum SearchEngine {
     static func score(_ text: String, query: String) -> Int {
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return 0 }
+        return normalizedScore(text, query: q)
+    }
+
+    private static func normalizedScore(_ text: String, query q: String) -> Int {
         let k = keys(for: text)
 
         if k.full == q { return 1000 }                              // 完全相等
@@ -228,9 +241,8 @@ enum SearchEngine {
     static func rank(_ query: String, in apps: [AppItem],
                      favoriteRanks: [String: Int] = [:],
                      usageScores: [String: Int] = [:]) -> [AppItem] {
-        let q = query.trimmingCharacters(in: .whitespaces)
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         guard !q.isEmpty else { return apps }
-        let hasPriority = !favoriteRanks.isEmpty || !usageScores.isEmpty
         var hasher = Hasher()
         hasher.combine(apps.count)
         for app in apps {
@@ -242,18 +254,23 @@ enum SearchEngine {
             hasher.combine(app.name)
             hasher.combine(app.alias ?? "")
         }
-        let cacheKey = "\(q.lowercased())#\(hasher.finalize())"
-        // Priority inputs change independently of the app list, so bypass the
-        // generic query cache when favorites or usage scores are supplied.
-        if !hasPriority, let cached = rankCache[cacheKey] { return cached }
+        hasher.combine(favoriteRanks)
+        hasher.combine(usageScores)
+        let fingerprint = hasher.finalize()
+        if rankingFingerprint != fingerprint {
+            rankCache.removeAll(keepingCapacity: true)
+            rankingFingerprint = fingerprint
+        }
+        // 只保存索引，刷新图标后始终返回当前应用对象。
+        if let indices = rankCache[q] { return indices.map { apps[$0] } }
 
-        let result = apps
-            .compactMap { app -> (AppItem, Int)? in
-                var best = score(app.name, query: q)
+        let result = apps.enumerated()
+            .compactMap { index, app -> (AppItem, Int, Int)? in
+                var best = normalizedScore(app.name, query: q)
                 if let alias = app.alias, !alias.isEmpty {
-                    best = max(best, score(alias, query: q))
+                    best = max(best, normalizedScore(alias, query: q))
                 }
-                return best > 0 ? (app, best) : nil
+                return best > 0 ? (app, best, index) : nil
             }
             .sorted { a, b in
                 if a.1 != b.1 { return a.1 > b.1 }
@@ -268,13 +285,10 @@ enum SearchEngine {
                 }
                 return a.0.displayName.localizedCaseInsensitiveCompare(b.0.displayName) == .orderedAscending
             }
-            .map(\.0)
-        if !hasPriority {
-            rankCache[cacheKey] = result
-            if rankCache.count > 32, let first = rankCache.keys.first {
-                rankCache.removeValue(forKey: first)
-            }
+        if rankCache.count >= 32, let first = rankCache.keys.first {
+            rankCache.removeValue(forKey: first)
         }
-        return result
+        rankCache[q] = result.map(\.2)
+        return result.map(\.0)
     }
 }

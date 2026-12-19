@@ -435,7 +435,10 @@ enum Settings {
 
     static var hotCorner: HotCorner {
         get { HotCorner(rawValue: defaults.string(forKey: "HotCorner") ?? "") ?? .disabled }
-        set { defaults.set(newValue.rawValue, forKey: "HotCorner") }
+        set {
+            defaults.set(newValue.rawValue, forKey: "HotCorner")
+            (NSApp.delegate as? AppDelegate)?.hotCornerChanged()
+        }
     }
 
     static var trackpadShortcut: TrackpadShortcut {

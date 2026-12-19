@@ -136,7 +136,35 @@ final class LayoutStore: ObservableObject {
     /// 上次扫描结果(路径 → AppItem),供不重扫磁盘的快速重建(如拖拽移动)使用。
     private var scannedByPath: [String: AppItem] = [:]
     private var refreshGeneration = 0
+    private var forceReconcile = true
     private var refreshInFlight = false
+    private var lastScanTime = -Double.infinity
+    private var sourcesChanged = true
+    private var rootMonitors: [DispatchSourceFileSystemObject] = []
+
+    // 只合并短时间内的重复唤起。手动刷新、导入和来源变更始终直接扫描。
+    func refreshOnWake() {
+        if sourcesChanged || ProcessInfo.processInfo.systemUptime - lastScanTime >= 30 {
+            refreshAsync(force: false)
+        }
+    }
+
+    // 仅在串行扫描队列操作监听器，避免网络目录打开时阻塞界面。
+    private func watchRoots(_ request: ScanRequest) {
+        rootMonitors.forEach { $0.cancel() }
+        rootMonitors.removeAll()
+        let roots = request.sources + request.customApps.map { ($0 as NSString).deletingLastPathComponent }
+        for path in Set(roots) {
+            let fd = open((path as NSString).expandingTildeInPath, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let monitor = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .revoke], queue: .main)
+            monitor.setEventHandler { [weak self] in self?.sourcesChanged = true }
+            monitor.setCancelHandler { close(fd) }
+            monitor.resume()
+            rootMonitors.append(monitor)
+        }
+    }
     private var refreshRequest: ScanRequest?
     private var pendingRefresh: (generation: Int, request: ScanRequest)?
     private var pendingSave: DispatchWorkItem?
@@ -202,14 +230,15 @@ final class LayoutStore: ObservableObject {
     }
 
     /// 后台扫描应用目录，避免启动台首次出现时阻塞主线程。
-    func refreshAsync() {
+    func refreshAsync(force: Bool = true) {
+        if force { forceReconcile = true }
         let request = ScanRequest(sources: layout.sources.filter(\.enabled).map(\.path),
                                   customApps: layout.customApps)
 
         // 多个唤起通知可能在数百毫秒内连续到达。同一来源扫描正在进行时
         // 直接复用它，来源变更则只保留最后一次请求，避免并发解码全部应用图标。
         if refreshInFlight {
-            guard request != refreshRequest else { return }
+            guard request != (pendingRefresh?.request ?? refreshRequest) else { return }
             refreshGeneration &+= 1
             pendingRefresh = (refreshGeneration, request)
             isRefreshing = true
@@ -223,8 +252,10 @@ final class LayoutStore: ObservableObject {
     private func startAsyncRefresh(generation: Int, request: ScanRequest) {
         refreshInFlight = true
         refreshRequest = request
+        sourcesChanged = false
         isRefreshing = true
         scanQueue.async { [weak self] in
+            self?.watchRoots(request)
             let scanned = AppScanner.scan(sources: request.sources,
                                           customPaths: request.customApps)
             DispatchQueue.main.async {
@@ -234,7 +265,13 @@ final class LayoutStore: ObservableObject {
                     // 把整个启动台错误清空。
                     let hasExistingApps = !self.layout.apps.isEmpty
                     if !scanned.isEmpty || !hasExistingApps {
-                        self.reconcile(scanned)
+                        self.lastScanTime = ProcessInfo.processInfo.systemUptime
+                        let unchanged = scanned.count == self.scannedByPath.count && scanned.allSatisfy { app in
+                            guard let old = self.scannedByPath[app.id] else { return false }
+                            return old.name == app.name && old.bundleID == app.bundleID && old.icon === app.icon
+                        }
+                        if !unchanged || self.forceReconcile { self.reconcile(scanned) }
+                        self.forceReconcile = false
                     }
                 }
                 self.refreshInFlight = false
@@ -606,6 +643,7 @@ final class LayoutStore: ObservableObject {
             throw LayoutBackupError.missingPage
         }
         layout = restored
+        forceReconcile = true
         save()
         refreshAsync()
     }
